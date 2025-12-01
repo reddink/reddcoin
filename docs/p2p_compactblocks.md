@@ -110,9 +110,12 @@ sign_block(block, signing_key)
 **Critical Discovery:** ReddCoin regtest has `DEPLOYMENT_SEGWIT` set to `ALWAYS_ACTIVE`:
 
 ```cpp
-// src/chainparams.cpp - CRegTestParams
+// src/chainparams.cpp - CRegTestParams (line 667)
+consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].bit = 3;
 consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nStartTime =
     Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nTimeout =
+    Consensus::BIP9Deployment::NO_TIMEOUT;
 ```
 
 **Impact:** ALL blocks on regtest MUST have witness commitments, regardless of compact block protocol version.
@@ -127,6 +130,81 @@ block = self.build_block_with_transactions(node, utxo, 5, segwit=True)
 ```
 
 The `use_witness` parameter for compact blocks only affects P2P serialization format (version 1 vs version 2), NOT whether the block itself contains witness data.
+
+#### Alternative Activation States (Testing Options)
+
+ReddCoin supports multiple segwit activation states via BIP9 deployment parameters:
+
+**1. ALWAYS_ACTIVE (-1)** - Default on regtest
+- Segwit is immediately active from genesis
+- No activation process required
+- Simplifies testing but cannot test activation logic
+- **Use case:** Most tests that just need segwit features
+
+**2. NEVER_ACTIVE (-2)** - Used on mainnet currently
+- Segwit never activates
+- Allows integrating code before deployment
+- **Use case:** Testing pre-segwit behavior
+
+**3. BIP9 Time-Based Activation** - Used on testnet
+- Activates via miner signaling between start and timeout times
+- Example from testnet (line 408):
+  ```cpp
+  consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nStartTime = 1672531200;  // Jan 1, 2023
+  consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nTimeout = 1704067200;    // Jan 1, 2024
+  ```
+- **Use case:** Testing activation process and transition period
+
+**4. Runtime Override with -vbparams** - Regtest only
+- Override deployment parameters at node startup
+- Syntax: `-vbparams=deployment:start:end[:min_activation_height]`
+- Available deployments: `testdummy`, `heightincb`, `cltv`, `csv`, `segwit`, `taproot`
+
+**Examples:**
+
+```python
+# Test segwit activation at specific time (BIP9 signaling)
+self.extra_args = [[
+    "-vbparams=segwit:0:999999999999",  # Start immediately, very long timeout
+]]
+
+# Test with segwit never activating
+self.extra_args = [[
+    "-vbparams=segwit:-2:999999999999",  # NEVER_ACTIVE
+]]
+
+# Test with delayed activation at specific height
+self.extra_args = [[
+    "-vbparams=segwit:0:999999999999:500",  # Activate at height 500
+]]
+
+# Test segwit activation in the past (immediate activation)
+self.extra_args = [[
+    "-vbparams=segwit:0:1",  # Timeout in past = activated
+]]
+```
+
+**Bitcoin Core Comparison:**
+
+Bitcoin Core regtest also uses `ALWAYS_ACTIVE` for most tests but provides `-vbparams` for testing activation logic. The key difference is:
+- **Bitcoin:** Tests can easily toggle between segwit/non-segwit using `-vbparams`
+- **ReddCoin:** Default is ALWAYS_ACTIVE, but same override capability exists
+
+**When to Use Each:**
+
+| State | When to Use | Example Test |
+|-------|-------------|--------------|
+| ALWAYS_ACTIVE | Most tests needing segwit features | p2p_compactblocks.py (current) |
+| NEVER_ACTIVE | Testing pre-segwit compatibility | p2p tests for legacy nodes |
+| BIP9 Activation | Testing activation process itself | feature_versionbits_test.py |
+| -vbparams override | One-off activation testing | Any test needing custom timing |
+
+**Important:** When using `-vbparams` to test activation, remember:
+1. Use `-vbparams=segwit:0:999999999999` for immediate activation
+2. Use `-vbparams=segwit:-2:0` for NEVER_ACTIVE
+3. Use `-vbparams=segwit:-1:0` for ALWAYS_ACTIVE (explicit)
+4. Activation requires BIP9 signaling (75% of blocks in window)
+5. Window size on regtest: 144 blocks (faster than mainnet)
 
 ### 5. Minimum Relay Fee
 
