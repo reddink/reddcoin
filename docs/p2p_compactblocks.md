@@ -10,6 +10,9 @@ This document captures all learnings from adapting the Bitcoin Core BIP 152 comp
 5. [Common Pitfalls](#common-pitfalls)
 6. [Test Progression](#test-progression)
 7. [Remaining Issues](#remaining-issues)
+8. [Proposed Architecture: Two-Phase Testing](#proposed-architecture-two-phase-testing-bitcoin-core-8910b471)
+9. [TODO List](#todo-list)
+10. [Summary of Adaptations Required](#summary-of-adaptations-required)
 
 ## Overview
 
@@ -511,7 +514,73 @@ blocks = self.nodes[0].generate(10)
 
 ## Common Pitfalls
 
-### Pitfall 1: Using Wrong Transaction Indices
+### Pitfall 1: -vbparams segwit:0:0 Causes Activation (CRITICAL)
+
+**Problem:** Using `-vbparams=segwit:0:0` does NOT keep segwit inactive - it actually causes segwit to activate!
+
+**Root Cause:** BIP9 versionbits state machine behavior:
+1. `nStartTime=0` causes immediate transition from DEFINED → STARTED (any block MTP > 0)
+2. Blocks mined during STARTED state automatically signal for segwit via `ComputeBlockVersion()`
+3. After 108 of 144 blocks signal (75% threshold), segwit transitions to LOCKED_IN
+4. After 144 more blocks, segwit becomes ACTIVE
+
+**Debug Confirmation:**
+```
+cmpctblock: pindex height=145, pprev height=144, segwit state=ACTIVE
+```
+
+**Wrong:**
+```python
+# This causes segwit to activate after ~144 blocks!
+self.extra_args = [[
+    "-vbparams=segwit:0:0",
+]]
+```
+
+**Correct:**
+```python
+# Far-future timestamps keep segwit in DEFINED state forever
+self.extra_args = [[
+    "-vbparams=segwit:2000000000:2000000001",  # Year 2033
+]]
+```
+
+**Why Far-Future Works:**
+- `nStartTime=2000000000` (year 2033) means blocks won't reach STARTED until then
+- Segwit stays in DEFINED state, `DeploymentActiveAt()` returns false
+- Blocks don't signal for segwit, no activation occurs
+
+### Pitfall 2: Mocktime Divergence Between Nodes (CRITICAL)
+
+**Problem:** When running multi-node tests, advancing mocktime on only one node causes P2P disconnections.
+
+**Root Cause:**
+- Node A has mocktime = 1000000 (advanced)
+- Node B has mocktime = 100 (not advanced)
+- P2P messages include timestamps
+- Nodes detect time difference > allowed skew and disconnect
+
+**Wrong:**
+```python
+# Only advances time on node 0 - other nodes get out of sync
+advance_time_for_pos(self.nodes[0], seconds=60)
+```
+
+**Correct:**
+```python
+# Advance time on ALL nodes to keep them synchronized
+advance_time_for_pos(self.nodes, seconds=60)
+```
+
+**Symptoms of Mocktime Divergence:**
+- P2P connections unexpectedly closed
+- "Timeout misbehavior" in debug.log
+- Blocks accepted by one node but rejected by another
+- Test passes first iteration but fails on second
+
+**Best Practice:** Always pass `self.nodes` (all nodes) to `advance_time_for_pos()` unless you have a specific reason to desynchronize nodes.
+
+### Pitfall 3: Using Wrong Transaction Indices
 
 ```python
 # ❌ Wrong - assumes first user tx is at vtx[1]
@@ -521,7 +590,7 @@ first_user_tx = block.vtx[1]
 first_user_tx = block.vtx[2]
 ```
 
-### Pitfall 2: Sending Coinstake to Mempool
+### Pitfall 4: Sending Coinstake to Mempool
 
 ```python
 # ❌ Wrong - tries to relay coinstake
@@ -533,7 +602,7 @@ for tx in block.vtx[2:]:
     node.send_message(msg_tx(tx))
 ```
 
-### Pitfall 3: Not Advancing Time Before PoS Generation
+### Pitfall 5: Not Advancing Time Before PoS Generation
 
 ```python
 # ❌ Wrong - might fail with "no valid coinstake found"
@@ -544,7 +613,7 @@ advance_time_for_pos(node, seconds=120)
 node.generate(1)
 ```
 
-### Pitfall 4: Using Insufficient Transaction Fees
+### Pitfall 6: Using Insufficient Transaction Fees
 
 ```python
 # ❌ Wrong - Bitcoin fee level
@@ -554,7 +623,7 @@ tx.vout.append(CTxOut(utxo[2] - 1000, script))
 tx.vout.append(CTxOut(utxo[2] - 100000, script))
 ```
 
-### Pitfall 5: Building Segwit=False Blocks on Regtest
+### Pitfall 7: Building Segwit=False Blocks on Regtest
 
 ```python
 # ❌ Wrong - segwit is ALWAYS_ACTIVE on regtest
@@ -564,7 +633,7 @@ block = self.build_block_with_transactions(node, utxo, 5, segwit=False)
 block = self.build_block_with_transactions(node, utxo, 5, segwit=True)
 ```
 
-### Pitfall 6: Not Resigning After Block Modification
+### Pitfall 8: Not Resigning After Block Modification
 
 ```python
 # ❌ Wrong - block hash changed but signature didn't
@@ -581,7 +650,7 @@ block.solve()
 sign_block(block, signing_key)
 ```
 
-### Pitfall 7: Not Responding to getblocktxn Requests
+### Pitfall 9: Not Responding to getblocktxn Requests
 
 ```python
 # ❌ Wrong - node times out waiting for response
@@ -596,6 +665,50 @@ with p2p_lock:
         response = msg_blocktxn()
         response.block_transactions = BlockTransactions(...)
         test_node.send_and_ping(response)
+```
+
+### Pitfall 10: Two-Node Architecture with Different Segwit States
+
+**Problem:** When testing compact blocks version 1 (pre-segwit) vs version 2 (segwit), a common approach is using two nodes:
+- Node 0: pre-segwit (`-vbparams=segwit:2000000000:2000000001`)
+- Node 1: segwit active (`-vbparams=segwit:-1:0` or default ALWAYS_ACTIVE)
+
+**Critical Issue:** Blocks generated by the segwit-active node cannot be submitted to the pre-segwit node.
+
+**Error:**
+```
+submitblock failed: unexpected-witness, version=0x20000000, unexpected-witness (SCRIPT_VERIFY_WITNESS)
+```
+
+**Root Cause:**
+- Segwit blocks include witness commitment in coinbase
+- Pre-segwit nodes reject blocks with witness data as invalid
+- `sync_blocks()` fails because nodes can't share the same chain
+
+**Implications:**
+- Cannot use simple `sync_blocks()` to keep nodes aligned
+- Each node must mine its own blocks
+- Tests must track separate chain tips per node
+- Multi-peer tests become significantly more complex
+
+**Workarounds:**
+1. **Single-node tests:** Test compact block v1 and v2 separately
+2. **Isolation:** Don't try to sync blocks between nodes with different segwit states
+3. **Pre-segwit only blocks:** Build blocks without witness data (but this limits testing)
+
+**Example Pattern for Two-Node Tests:**
+```python
+# Each test maintains separate block state per node
+def test_compactblock_requests(self, test_node, version, build_node, target_node):
+    """
+    build_node: Node to build blocks from (matches P2P connection)
+    target_node: Node to check blockchain state
+    """
+    # Build block using the node that matches the P2P connection
+    block = self.build_block_with_transactions(build_node, utxo, 5, segwit=True)
+
+    # Only check state on the target node
+    assert_equal(int(target_node.getbestblockhash(), 16), block.sha256)
 ```
 
 ## Test Progression
@@ -665,6 +778,319 @@ block.solve()
 
 **TODO:** Debug the exact failure scenario and fix.
 
+### Issue 4: Two-Node Architecture Block Incompatibility (NEW)
+
+**Discovery:** Blocks generated on segwit-active nodes cannot be synced to pre-segwit nodes.
+
+**Error:**
+```
+submitblock failed: unexpected-witness, version=0x20000000
+```
+
+**Root Cause:**
+- Segwit blocks include witness commitment in coinbase output
+- Pre-segwit nodes treat witness data as invalid/unexpected
+- Cannot `sync_blocks()` between nodes with different segwit states
+
+**Impact on Testing:**
+- Cannot use simple two-node architecture for compact block v1 vs v2 testing
+- Each node operates on its own chain
+- `test_compactblock_requests` needs separate `build_node` and `target_node` parameters
+
+**Current Workaround:** Added `build_node/target_node` pattern to avoid cross-node block sharing.
+
+**TODO:** Explore alternatives - possibly single-node architecture or blocks without witness data.
+
+### Issue 5: Debug Logging Added to net_processing.cpp
+
+**Status:** Debug logging was added to `src/net_processing.cpp` (lines ~3618-3635) to trace compact block rejection reasons.
+
+**Logging Added:**
+```cpp
+// Log detailed versionbits info for debugging
+ThresholdState segwit_state = g_versionbitscache.State(pindex->pprev, ...);
+LogPrint(BCLog::CMPCTBLOCK, "cmpctblock %s: pindex height=%d, pprev height=%d, segwit state=%s\n", ...);
+```
+
+**TODO:** Remove or conditionally disable this debug logging before merge.
+
+## Proposed Architecture: Two-Phase Testing (Bitcoin Core 8910b471)
+
+### Current Problem
+
+The current ReddCoin test uses two nodes with **different segwit states simultaneously**:
+- Node 0: Pre-segwit (`-vbparams=segwit:2000000000:2000000001`)
+- Node 1: Segwit always active (`-vbparams=segwit:-1:0`)
+
+**Critical Flaw:** Blocks generated on the segwit-active node cannot be synced to the pre-segwit node due to "unexpected-witness" errors. This breaks `sync_blocks()` and causes test failures.
+
+### Original Bitcoin Core Approach (commit 8910b471)
+
+Bitcoin Core's original test used a **two-phase approach** where **both nodes transition together**:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    TWO-PHASE TEST ARCHITECTURE                  │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  PHASE 1: Pre-SegWit                                           │
+│  ┌──────────────────────────────────────────────────────────┐  │
+│  │ Both nodes: segwit NOT active                            │  │
+│  │ - test_node connects to node 0                           │  │
+│  │ - segwit_node connects to node 1 (NODE_WITNESS flag)     │  │
+│  │ - old_node connects to node 1 (no NODE_WITNESS flag)     │  │
+│  │                                                          │  │
+│  │ Tests run with compact blocks VERSION 1 (txid-based)     │  │
+│  └──────────────────────────────────────────────────────────┘  │
+│                           │                                     │
+│                           ▼                                     │
+│                    activate_segwit()                            │
+│                   (mine ~432 blocks)                            │
+│                           │                                     │
+│                           ▼                                     │
+│  PHASE 2: Post-SegWit                                          │
+│  ┌──────────────────────────────────────────────────────────┐  │
+│  │ Both nodes: segwit ACTIVE                                │  │
+│  │ - Same peer connections                                  │  │
+│  │ - Blocks now include witness commitments                 │  │
+│  │                                                          │  │
+│  │ Tests run with compact blocks VERSION 2 (wtxid-based)    │  │
+│  └──────────────────────────────────────────────────────────┘  │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Key Differences
+
+| Aspect | Current ReddCoin | Original Bitcoin |
+|--------|------------------|------------------|
+| Node segwit states | Different (one pre, one post) | Same (both transition together) |
+| Block compatibility | Incompatible between nodes | Compatible (same state) |
+| `sync_blocks()` | Fails with "unexpected-witness" | Works normally |
+| Test phases | Single phase | Two phases (pre/post activation) |
+| Activation method | Static via `-vbparams` | Dynamic via `activate_segwit()` |
+
+### Proposed Changes for ReddCoin
+
+#### Step 1: Start Both Nodes Pre-SegWit
+
+```python
+def set_test_params(self):
+    self.num_nodes = 2
+    self.extra_args = [
+        [
+            # Both nodes start with segwit NOT active
+            # Use BIP9 time-based activation that will trigger during test
+            "-vbparams=segwit:0:999999999999",  # Start at 0, no timeout
+            "-acceptnonstdtxn=1",
+            "-whitelist=127.0.0.1",
+        ],
+        [
+            # Same configuration for node 1
+            "-vbparams=segwit:0:999999999999",
+            "-acceptnonstdtxn=1",
+            "-whitelist=127.0.0.1",
+        ]
+    ]
+```
+
+#### Step 2: Create Activation Method
+
+```python
+def activate_segwit(self):
+    """Activate segwit via BIP9 signaling.
+
+    ReddCoin regtest BIP9 parameters:
+    - Window size: 144 blocks
+    - Threshold: 108 blocks (75%)
+    - Blocks automatically signal when in STARTED state
+
+    Need: 144 blocks (STARTED → LOCKED_IN) + 144 blocks (LOCKED_IN → ACTIVE)
+    """
+    # Advance time to ensure mocktime > 0 (triggers STARTED state)
+    advance_time_for_pos(self.nodes, seconds=600)
+
+    # Generate enough blocks to trigger activation
+    # 144 blocks for signaling window + 144 blocks for lock-in period
+    self.log.info("Activating segwit via BIP9 signaling...")
+    self.nodes[0].generate(144)  # First window - signals for segwit
+    self.sync_all()
+
+    # Check we're in LOCKED_IN state
+    status = self.nodes[0].getblockchaininfo()['softforks']['segwit']['bip9']['status']
+    self.log.info(f"After first window: segwit status = {status}")
+    assert_equal(status, 'locked_in')
+
+    # Generate second window to activate
+    advance_time_for_pos(self.nodes, seconds=600)
+    self.nodes[0].generate(144)
+    self.sync_all()
+
+    # Verify activation
+    assert softfork_active(self.nodes[0], "segwit")
+    assert softfork_active(self.nodes[1], "segwit")
+    self.log.info("SegWit activated on both nodes!")
+```
+
+#### Step 3: Restructure run_test()
+
+```python
+def run_test(self):
+    # ═══════════════════════════════════════════════════════════════
+    # PHASE 1: PRE-SEGWIT TESTING (Compact Blocks Version 1)
+    # ═══════════════════════════════════════════════════════════════
+    self.log.info("=" * 60)
+    self.log.info("PHASE 1: Pre-SegWit Testing (Compact Blocks v1)")
+    self.log.info("=" * 60)
+
+    # Initial block generation (stay below activation threshold)
+    self.nodes[0].generate(100)
+    self.sync_all()
+
+    # Verify segwit is NOT active
+    assert not softfork_active(self.nodes[0], "segwit")
+    assert not softfork_active(self.nodes[1], "segwit")
+
+    # Setup P2P connections
+    self.test_node = self.nodes[0].add_p2p_connection(TestP2PConn(cmpct_version=1))
+    self.segwit_node = self.nodes[1].add_p2p_connection(TestP2PConn(cmpct_version=1))
+    self.old_node = self.nodes[1].add_p2p_connection(TestP2PConn(cmpct_version=1))
+
+    # Create UTXOs for testing
+    self.make_utxos()
+
+    # Run Phase 1 tests (compact blocks v1, no witness)
+    self.log.info("Testing SENDCMPCT (v1)...")
+    self.test_sendcmpct(self.test_node, old_node=self.old_node)
+
+    self.log.info("Testing compactblock construction (v1)...")
+    self.test_compactblock_construction(self.test_node, use_witness_address=False)
+
+    # ... more Phase 1 tests ...
+
+    # ═══════════════════════════════════════════════════════════════
+    # ACTIVATION: Transition to SegWit
+    # ═══════════════════════════════════════════════════════════════
+    self.log.info("=" * 60)
+    self.log.info("ACTIVATING SEGWIT...")
+    self.log.info("=" * 60)
+
+    self.activate_segwit()
+
+    # ═══════════════════════════════════════════════════════════════
+    # PHASE 2: POST-SEGWIT TESTING (Compact Blocks Version 2)
+    # ═══════════════════════════════════════════════════════════════
+    self.log.info("=" * 60)
+    self.log.info("PHASE 2: Post-SegWit Testing (Compact Blocks v2)")
+    self.log.info("=" * 60)
+
+    # Reconnect P2P with version 2 support
+    self.nodes[0].disconnect_p2ps()
+    self.nodes[1].disconnect_p2ps()
+
+    self.test_node = self.nodes[0].add_p2p_connection(TestP2PConn(cmpct_version=2))
+    self.segwit_node = self.nodes[1].add_p2p_connection(TestP2PConn(cmpct_version=2))
+    self.old_node = self.nodes[1].add_p2p_connection(TestP2PConn(cmpct_version=1))
+
+    # Recreate UTXOs (old ones may be spent/matured)
+    self.make_utxos()
+
+    # Run Phase 2 tests (compact blocks v2, with witness)
+    self.log.info("Testing SENDCMPCT (v2)...")
+    self.test_sendcmpct(self.test_node, old_node=self.old_node)
+
+    self.log.info("Testing compactblock construction (v2)...")
+    self.test_compactblock_construction(self.test_node, use_witness_address=True)
+
+    # ... more Phase 2 tests ...
+```
+
+### ReddCoin-Specific Considerations
+
+#### Challenge 1: PoS Block Signaling
+
+ReddCoin PoS blocks automatically signal for segwit when in STARTED state (via `ComputeBlockVersion()`). This means:
+- We cannot stay in STARTED state without activating
+- Must carefully control the number of blocks generated before activation
+
+**Solution:** Start with mocktime=0, generate limited blocks in Phase 1, then explicitly trigger activation.
+
+#### Challenge 2: Block Timing
+
+PoS requires coin age and proper mocktime:
+- Must advance mocktime before block generation
+- Activation requires ~288 blocks (144 + 144)
+- Each block advances mocktime by 60 seconds
+
+**Solution:** Use `advance_time_for_pos()` strategically:
+```python
+# Phase 1: Limited blocks (stay below 144)
+advance_time_for_pos(self.nodes, seconds=600)
+self.nodes[0].generate(100)  # < 144 blocks
+
+# Activation: Full 288 blocks
+advance_time_for_pos(self.nodes, seconds=3600)
+self.nodes[0].generate(288)
+```
+
+#### Challenge 3: UTXO Management
+
+After activation, the test needs fresh UTXOs:
+- Original UTXOs may be spent during Phase 1 tests
+- Coinstake maturity adds complexity
+
+**Solution:** Call `make_utxos()` again after activation.
+
+## TODO List
+
+### Critical Priority (Architecture Rework)
+
+- [ ] **Implement two-phase test architecture** - Follow Bitcoin Core 8910b471 approach:
+  - Both nodes start with segwit in STARTED state (not active)
+  - Run Phase 1 tests (compact blocks v1, pre-segwit)
+  - Call `activate_segwit()` to trigger BIP9 activation
+  - Run Phase 2 tests (compact blocks v2, post-segwit)
+
+- [ ] **Create `activate_segwit()` method** - Generate ~288 blocks to trigger activation:
+  - 144 blocks for signaling window (STARTED → LOCKED_IN)
+  - 144 blocks for lock-in period (LOCKED_IN → ACTIVE)
+  - Verify activation on both nodes
+
+- [ ] **Restructure `run_test()`** - Split into two phases:
+  - Phase 1: All v1 compact block tests
+  - Activation transition
+  - Phase 2: All v2 compact block tests
+
+- [ ] **Update P2P connections** - Reconnect peers between phases:
+  - Phase 1: All peers use cmpct_version=1
+  - Phase 2: Segwit peers use cmpct_version=2, old peer stays at v1
+
+### High Priority
+
+- [ ] **Fix mocktime synchronization** - Ensure ALL calls to `advance_time_for_pos()` use `self.nodes` (all nodes) instead of `self.nodes[0]`
+- [ ] **Audit block signing** - Ensure consistent signing key across all block modifications
+
+### Medium Priority
+
+- [ ] **Investigate witness validation** - Determine if ReddCoin's acceptance of corrupted witness is intentional or a bug
+- [ ] **Multi-peer reconstruction test** - Debug and fix `test_compactblock_reconstruction_multiple_peers`
+- [ ] **Clean up debug logging** - Remove or conditionally compile debug statements in `net_processing.cpp`
+
+### Low Priority
+
+- [ ] **Documentation** - Continue updating this document with new findings
+- [ ] **Test coverage** - Add tests for ReddCoin-specific compact block behavior
+- [ ] **Performance** - Review mocktime advancement intervals (120s may be conservative)
+
+### Completed
+
+- [x] Identify `-vbparams=segwit:0:0` activation issue
+- [x] Implement far-future timestamp solution (`2000000000:2000000001`)
+- [x] Add `build_node/target_node` pattern to `test_compactblock_requests`
+- [x] Fix multiple mocktime advancement calls to use `self.nodes`
+- [x] Add debug logging to trace segwit state transitions
+- [x] Document pitfalls for future reference
+
 ## Summary of Adaptations Required
 
 When adapting Bitcoin Core tests to ReddCoin PoS:
@@ -681,6 +1107,9 @@ When adapting Bitcoin Core tests to ReddCoin PoS:
 10. **Prefill coinbase AND coinstake** - In compact blocks
 11. **Handle getblocktxn requests** - Respond to prevent timeout
 12. **Resign after modifications** - When block merkle root changes
+13. **Use far-future -vbparams** - Use `segwit:2000000000:2000000001` NOT `segwit:0:0` for pre-segwit
+14. **Synchronize mocktime on ALL nodes** - Use `advance_time_for_pos(self.nodes, ...)` not `self.nodes[0]`
+15. **Separate build/target nodes** - When testing across segwit boundaries, blocks cannot be shared
 
 ## References
 
