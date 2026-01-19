@@ -30,60 +30,76 @@ ReddCoin has a significantly higher minimum relay fee than Bitcoin:
 | High fee | 0.002 | 200,000 | Above filter, should relay |
 | Sync tx | 0.003 | 300,000 | 3x min relay for sync verification |
 
-### 3. Mocktime and Trickle Relay
+### 3. Mocktime Initialization (Critical Fix)
 
-ReddCoin tests using mocktime encounter issues with the trickle relay timer:
+**Problem**: When nodes restart, their `node.mocktime` Python attribute is unset (0). If the test uses `if self.nodes[1].mocktime` to conditionally pass mocktime to restart args, an unset value results in no mocktime argument, causing the node to start with real time (e.g., 2026) while mempool state is from cache (e.g., 2022). This 4-year mismatch causes incorrect feefilter calculations (e.g., 0.09452957 RDD/kvB instead of the expected minimum).
 
-**Problem**: Transaction relay uses a trickle timer to batch INV messages:
+**Solution**: Initialize mocktime from cache block time at the START of test_feefilter_forcerelay(), before any restarts:
+
+```python
+def test_feefilter_forcerelay(self):
+    # Initialize mocktime from cache block time BEFORE any restarts
+    cache_time = self.nodes[0].getblockheader(self.nodes[0].getbestblockhash())['time']
+    for node in self.nodes:
+        node.setmocktime(cache_time)
+        node.mocktime = cache_time
+```
+
+### 4. Trickle Relay and Connection Direction
+
+**Problem**: Transaction relay uses a Poisson-distributed trickle timer that doesn't respect mocktime:
 - Inbound peers: 5 second delay (`INBOUND_INVENTORY_BROADCAST_INTERVAL`)
 - Outbound peers: 2 second delay (`OUTBOUND_INVENTORY_BROADCAST_INTERVAL`)
 
-When mocktime is frozen (no blocks being generated), the trickle timer never fires for outbound connections, preventing transaction relay.
+The `-whitelist=noban,relay@127.0.0.1` only bypasses trickle for **inbound** connections. Originally, `connect_nodes(1, 0)` had node1 connect to node0, making node0 an outbound peer from node1's perspective, subject to trickle delays.
 
-**Solution**: Call `advance_time_for_pos()` after creating transactions to advance mocktime and trigger the trickle timer:
+**Solution**: Change to `connect_nodes(0, 1)` so node1 sees node0 as an inbound (whitelisted) peer:
+
+```python
+# Connect node0 to node1 so node1 sees node0 as inbound (whitelisted)
+# This allows node1 to relay transactions to node0 without trickle delay
+self.connect_nodes(0, 1)
+```
+
+### 5. Mempool Synchronization
+
+**Problem**: Transactions created on node1 need time to propagate to node0 before the test connection can receive inv messages for them.
+
+**Solution**: Add `sync_mempools()` after creating transactions to ensure node0 has received them:
 
 ```python
 txids = [miniwallet.send_self_transfer(fee_rate=Decimal('0.002'), from_node=node1)['wtxid'] for _ in range(3)]
-advance_time_for_pos(self.nodes, seconds=5)  # Trigger trickle timer
+advance_time_for_pos(self.nodes, seconds=10)
+self.sync_mempools()  # ensure node0 has received txs from node1
 conn.wait_for_invs_to_match(txids)
 ```
 
-### 4. Mocktime Tracking Fix
+### 6. Time Advancement
 
-The `advance_time_for_pos()` function was updated to track mocktime properly:
+**Problem**: 5 seconds of mocktime advancement wasn't always sufficient for trickle relay to complete between nodes.
 
-**Previous behavior**: Always read time from block header, so multiple calls without generating blocks would not advance time.
-
-**Fixed behavior**: Track mocktime in `node.mocktime` attribute and use it when set:
+**Solution**: Increase time advancement to 10 seconds for all transaction batches:
 
 ```python
-def advance_time_for_pos(nodes, seconds=60):
-    if hasattr(nodes[0], 'mocktime') and nodes[0].mocktime:
-        current_time = nodes[0].mocktime
-    else:
-        current_time = nodes[0].getblockheader(nodes[0].getbestblockhash())['time']
-    new_time = current_time + seconds
-    set_node_times(nodes, new_time)
-    return new_time
+advance_time_for_pos(self.nodes, seconds=10)
 ```
 
-This allows multiple `advance_time_for_pos()` calls to cumulatively advance time.
-
-### 5. Whitelist Configuration
+### 7. Whitelist Configuration
 
 The test uses `-whitelist=noban,relay@127.0.0.1` to:
 1. Prevent timeout disconnections from the mocktime bug in `net.cpp`
 2. Bypass trickle relay delays for inbound test connections
 3. Speed up test execution
 
-**Note**: Whitelist only applies to inbound connections. Inter-node communication (node1 → node0) uses outbound connections from node1's perspective, which still require the trickle timer to fire.
+**Note**: Whitelist only applies to inbound connections. The connection direction fix (point 4) ensures inter-node relay benefits from whitelisting.
 
 ## Test Structure
 
 ### test_feefilter_forcerelay()
-Verifies that:
-- Normal peers receive feefilter messages
-- Peers with `forcerelay` permission do not receive feefilter messages
+1. **Initialize mocktime** from cache block time for all nodes
+2. Verify normal peers receive feefilter messages
+3. Verify peers with `forcerelay` permission do not receive feefilter messages
+4. **Pass mocktime as startup argument** when restarting nodes
 
 ### test_feefilter()
 Main fee filter functionality test:
@@ -99,6 +115,15 @@ Main fee filter functionality test:
 Verifies that feefilter messages are not sent:
 - To block-relay-only peers
 - When node is in `-blocksonly` mode
+
+## Summary of All Changes
+
+1. **Mocktime initialization**: Set mocktime from cache at test start
+2. **Mocktime startup arg**: Pass `-mocktime` when restarting nodes
+3. **Connection direction**: `connect_nodes(0, 1)` instead of `connect_nodes(1, 0)`
+4. **sync_mempools()**: Added after each transaction batch from node1
+5. **Time advancement**: Increased from 5s to 10s
+6. **Comments**: Updated to explain ReddCoin-specific behavior
 
 ## Related Fixes
 
@@ -151,12 +176,13 @@ If transactions are not being relayed:
    received: feefilter (8 bytes) peer=X
    ```
 
-2. Verify mocktime is advancing (add debug logging to `net_processing.cpp`):
-   ```cpp
-   LogPrintf("FEEFILTER_DEBUG: nNextInvSend=%lld current_time=%lld\n",
-             nNextInvSend.count(), current_time.count());
+2. Verify mocktime is initialized:
+   ```python
+   self.log.info(f"Mocktime: {self.nodes[0].mocktime}")
    ```
 
-3. Ensure `advance_time_for_pos()` is called after transaction creation
+3. Ensure `sync_mempools()` is called after creating transactions on node1
 
-4. Check that whitelist is applied (only affects inbound connections)
+4. Check connection direction - node1 should see node0 as inbound for whitelist benefits
+
+5. Verify mocktime is passed as startup argument when restarting nodes
