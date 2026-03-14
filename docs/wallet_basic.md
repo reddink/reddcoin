@@ -233,12 +233,33 @@ confirmed_txs = [tx for tx in txs if tx['confirmations'] > 0]
 
 ---
 
+## 13. Framework Fix: sync_time() with Stopped Nodes
+
+**Problem:** The test stops node 3 in `setup_network()` (line 41). When `generate()` is called on any node, the framework's `sync_time()` callback iterates ALL nodes (including stopped node 3) and crashes with `[node 3] Error: no RPC connection`.
+
+**Root cause:** `sync_time()` in `test_framework.py` did not filter out stopped nodes:
+```python
+rpc_connections = nodes or self.nodes  # includes stopped node 3
+```
+
+**Fix:** Added a filter in `sync_time()` to skip stopped nodes:
+```python
+rpc_connections = nodes or self.nodes
+# Filter out stopped nodes that don't have RPC connections
+rpc_connections = [n for n in rpc_connections if n.running and n.rpc_connected]
+```
+
+This fix is safe because `node.running` and `node.rpc_connected` are already maintained by `stop_node()` and `start_node()`, and other tests with stopped nodes also benefit.
+
+---
+
 ## Verification
 
 Run the adapted test:
 
 ```bash
-./test/functional/wallet_basic.py
+python3 test/functional/wallet_basic.py --descriptors
+python3 test/functional/wallet_basic.py --legacy-wallet
 ```
 
 ---
@@ -248,6 +269,7 @@ Run the adapted test:
 | File | Description |
 |------|-------------|
 | `test/functional/wallet_basic.py` | The adapted test |
+| `test/functional/test_framework/test_framework.py` | `sync_time()` fix for stopped nodes |
 | `test/functional/test_framework/messages.py` | `COINBASE_REWARD`, `NORMAL_BLOCK_REWARD` constants |
 | `test/functional/test_framework/util.py` | `advance_time_for_pos()` helper |
 | `src/validation.h:66` | `DEFAULT_MIN_RELAY_TX_FEE` definition |
