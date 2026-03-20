@@ -29,7 +29,12 @@ ReddCoin's minimum relay fee is 100,000 sat/kB (100× Bitcoin's 1,000 sat/kB).
 | `double_spends_filtered` (line 355) | `Decimal("0.00051000")` | `Decimal("0.051")` | 0.001 RDD fee |
 | `double_spends_filtered` (line 356) | `Decimal("0.00050000")` | `Decimal("0.05")` | Change output above dust |
 
-### 5. No Changes Needed For
+### 5. UTXO Locking in `test_double_send` (lines 304-313)
+PoS coinstake consumes UTXOs during block generation. In `test_double_send`, `nodes[2].generate(2)` was consuming the UTXO that the signed transaction needs to spend, causing `bad-txns-inputs-missingorspent` when `sendrawtransaction` was called afterwards.
+
+**Fix**: Lock the UTXO with `lockunspent(False)` before generating blocks, then unlock with `lockunspent(True)` before sending the raw transaction. This prevents coinstake from selecting that UTXO while still allowing the explicit raw transaction to use it.
+
+### 6. No Changes Needed For
 - `key_to_p2wpkh` — already uses `rcrt` HRP via `address.py:107`
 - `split_network()`/`join_network()` — framework handles this
 - `generate()` calls during splits — framework has PoS retry logic
