@@ -73,6 +73,14 @@ assert ("headers" not in peer.last_message or len(peer.last_message["headers"].h
 
 After sync, the same request returns headers and node 2 is confirmed still in IBD.
 
+### 6. Use `generate()` Instead of `generatetoaddress()`
+
+The raw `generatetoaddress()` RPC doesn't advance mocktime. With frozen mocktime, P2P `nNextInvSend` timers never fire and blocks don't propagate. Switched to `generate()` which auto-advances mocktime by 60s per block.
+
+### 7. Mocktime Sync Before sync_blocks
+
+After generating blocks on node 0, mocktime has advanced. Sync mocktime to nodes 1/2 before `sync_blocks()` to prevent relay issues. Node 2 keeps its 24h offset to remain in IBD.
+
 ## No PoS Impact
 
 The test only generates 50 blocks (all PoW, well below the PoS transition at height 90).
